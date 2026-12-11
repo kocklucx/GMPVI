@@ -7,6 +7,7 @@ class VGM_PVI:
     Inputs:
         - p: dimension of the linear predictor / dimension of the parameter vector theta
         - k_init: initial number of mixture components
+        - beta: penalty parameter beta
         - model: name of the underlying base model:
                 - 'Gaussian': for a Gaussian regression model with fixed variance
                 - 'Gaussian_var': for a Gaussian regression model with unknown variance, the last entry in theta corresponds to the variance in this model
