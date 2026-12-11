@@ -14,8 +14,8 @@ y = covariable.pow(3)+torch.tensor(sigma2).sqrt()*torch.randn((n,1))
 x = torch.cat([torch.ones((n,1)),covariable],axis=1) # design matrix
 
 # train VGM-PVI
-pvi = VGM_PVI(p=len(x[0]),k_init=5,model='Gaussian',prior='Gaussian',additional_parameters={'tau2': tau2, 'sigma2': sigma2})
-pvi.train(y=y,x=x,beta=0.05)
+pvi = VGM_PVI(p=len(x[0]),beta=0.05,k_init=5,model='Gaussian',prior='Gaussian',additional_parameters={'tau2': tau2, 'sigma2': sigma2})
+pvi.train(y=y,x=x)
 
 # true posterior mean
 cov_posterior = torch.linalg.inv(1/tau2+1/sigma2*x.T@x)
