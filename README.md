@@ -31,6 +31,7 @@ vgm_pvi.py contains code to train VGM-PVI on generalised linear models (GLMs). E
 
      - p: dimension of the linear predictor / dimension of the parameter vector theta
      - k_init: initial number of mixture components
+     - beta: penalty parameter beta
      - model: name of the underlying base model:
                 - 'Gaussian': for a Gaussian regression model with fixed variance
                 - 'Gaussian_var': for a Gaussian regression model with unknown variance, the last entry in theta corresponds to the variance in this model
@@ -47,7 +48,7 @@ To extend this code to custom likelihood and prior specifications, respective an
 ## Reproduction of results from the paper
 To reproduce the experiments from the paper you need to run the respective .py file. The code is tested with Python 3.12.2. 
 
-  a) simulation_binomial.py reproduces the simulation study presented in Section 4.1 of the main paper.
+  a) simulation_poisson.py reproduces the simulation study presented in Section 4.1 of the main paper.
 
   b) Gamma_telescope_data.py reproduces the logistic regression example presented in Section 4.2 of the main paper.
 
@@ -57,7 +58,16 @@ To reproduce the experiments from the paper you need to run the respective .py f
 
   e) Code for the extension of VGM-PVI to latent Gaussian process models in the context of the example discussed in Section 6 of the main paper is given in the sub-folder latent_Gaussian_processes
 
+  f) simulation_binomial.py reproduces the Binomial example presented in the Supporting Information.
+  
 ## Citation
 
 If you use this work, please cite our paper.
 
+```bibtex
+@article{KocSisRodNot2026,
+  title={Predictive variational inference for flexible regression models},
+  author={Kock, Lucas and Sisson, Scott A. and Rodrigues, G. S. and Nott, David J.},
+  journal={arXiv preprint arXiv:2602.22582},
+  year={2026}
+}
