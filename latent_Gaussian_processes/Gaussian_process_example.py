@@ -1,37 +1,265 @@
 import math
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.optim as optim
 import matplotlib.pyplot as plt
-import pandas as pd
+from copy import deepcopy
 
-def predict(x_star,m,log_s):
-    """
-    Approximate posterior over f* under q(f):
-    mean: μ* = K_*x K_xx^{-1} m
-    cov:  Σ* = K_** − K_*x K_xx^{-1} K_x* + K_*x K_xx^{-1} S K_xx^{-1} K_x*
-    Returns mean and marginal variance (diagonal of cov).
-    """
+class VGM_PVI_GP:
+    def __init__(self, x, y, k_init, beta, gamma=1.0,
+                 varying_weights=True, jitter=1e-6):
+        self.dtype = torch.float64
+        self.x = x.to(dtype=self.dtype)
+        self.y = y.to(dtype=self.dtype).flatten()
+        self.n = len(self.y)
+        self.k = k_init
+        self.beta = beta
+        self.gamma = gamma
+        self.varying_weights = varying_weights
+        self.jitter = jitter
 
-    Kxs = kernel(x,x_star)     
-    Kss = kernel(x_star,x_star) 
-    A = torch.cholesky_solve(Kxs, Lk)
-    A = A 
-    mean_star = (A.T @ m) 
-    base_cov = Kss - Kxs.T @ A 
-    S = torch.diag(log_s.exp()**2)
-    B = A 
-    term = B.T @ S @ B 
-    cov_star = base_cov + term
-    var_star = torch.diag(cov_star).contiguous()
-    return mean_star, var_star
+        self.x_w = torch.cat([torch.ones(self.n, 1, dtype=self.dtype,
+                                        device=self.x.device), self.x], dim=1)
+        p_w = self.x_w.shape[1] if varying_weights else 1
+        self.eta = torch.cat([
+            torch.zeros(1, p_w, dtype=self.dtype, device=self.x.device),
+            torch.randn(self.k-1, p_w, dtype=self.dtype, device=self.x.device)
+        ])
+        self.mu = 2 * torch.randn(self.k, self.n, dtype=self.dtype, device=self.x.device)
+        self.log_s = torch.full((self.k, self.n), -1.0,
+                                dtype=self.dtype, device=self.x.device)
+        self.log_sigma = torch.full((self.k,), -2.5,
+                                    dtype=self.dtype, device=self.x.device)
 
-def kernel(xa,xb,gamma=1.0):
-    xa_ = xa 
-    xb_ = xb 
-    d2 = (xa_[:, None, :] - xb_[None, :, :]).pow(2).sum(dim=2)
-    return torch.exp(-0.5* gamma * d2)
+        self.K = self.kernel(self.x, self.x) + jitter * torch.eye(
+            self.n, dtype=self.dtype, device=self.x.device)
+        self.Lk = torch.linalg.cholesky(self.K)
+        self.Kinv_diag = torch.diagonal(torch.cholesky_inverse(self.Lk))
+        self.logdetK = 2 * torch.log(torch.diagonal(self.Lk)).sum()
+
+    def kernel(self, xa, xb):
+        d2 = (xa[:, None, :] - xb[None, :, :]).pow(2).sum(dim=2)
+        return torch.exp(-0.5 * self.gamma * d2)
+
+    def gmm_parameters(self, x_w=None, return_parameters=True):
+        if x_w is None:
+            x_w = self.x_w
+        if self.varying_weights:
+            logits = x_w @ self.eta.T
+        else:
+            logits = self.eta[:, 0].unsqueeze(0).expand(len(x_w), -1)
+        self.w = torch.softmax(logits, dim=1)
+        self.w_bar = torch.softmax(
+            (self.x_w @ self.eta.T) if self.varying_weights
+            else self.eta[:, 0].unsqueeze(0).expand(self.n, -1), dim=1
+        ).mean(dim=0)
+        self.sigma = self.log_s.exp().pow(2)
+        if return_parameters:
+            return self.w, self.mu, self.sigma
+
+    def entropy_gmm(self):
+        entropy = 0
+        log_w = torch.log(self.w_bar.clamp_min(1e-300))
+        for i in range(self.k):
+            overlaps = []
+            for j in range(self.k):
+                var = self.sigma[i] + self.sigma[j]
+                log_density = -0.5 * (
+                    self.n * math.log(2 * math.pi)
+                    + torch.log(var).sum()
+                    + ((self.mu[i] - self.mu[j]).pow(2) / var).sum()
+                )
+                overlaps.append(log_w[j] + log_density)
+            entropy -= self.w_bar[i] * torch.logsumexp(torch.stack(overlaps), dim=0)
+        return entropy
+
+    def predictive_score(self):
+        log_w = torch.log(self.w.clamp_min(1e-300))
+        log_density = []
+        for comp in range(self.k):
+            variance = self.sigma[comp] + self.log_sigma[comp].exp().pow(2)
+            log_density.append(torch.distributions.Normal(
+                self.mu[comp], variance.sqrt()).log_prob(self.y))
+        return torch.logsumexp(log_w + torch.stack(log_density, dim=1), dim=1).sum()
+
+    def expected_log_prior(self):
+        l = 0
+        for comp in range(self.k):
+            quadratic = self.mu[comp] @ torch.cholesky_solve(
+                self.mu[comp].unsqueeze(1), self.Lk).squeeze(1)
+            trace = (self.sigma[comp] * self.Kinv_diag).sum()
+            l += self.w_bar[comp] * (-0.5 * (
+                self.n * math.log(2 * math.pi) + self.logdetK
+                + quadratic + trace))
+        return l
+
+    def expected_log_likelihood(self):
+        l = 0
+        for comp in range(self.k):
+            sigma2 = self.log_sigma[comp].exp().pow(2)
+            l += self.w_bar[comp] * (
+                -0.5 * self.n * (math.log(2 * math.pi) + 2 * self.log_sigma[comp])
+                -0.5 / sigma2 * (
+                    (self.y - self.mu[comp]).pow(2).sum()
+                    + self.sigma[comp].sum())
+            )
+        return l
+
+    def sga(self, n_iter=20000, lr=0.01):
+        parameters = [self.eta, self.mu, self.log_s, self.log_sigma]
+        for par in parameters:
+            par.requires_grad_(True)
+        mask_eta = torch.ones_like(self.eta)
+        mask_eta[0] = 0
+        hook = self.eta.register_hook(lambda grad: grad * mask_eta)
+        optimizer = torch.optim.Adam(parameters, lr=lr, maximize=True)
+        for t in range(n_iter):
+            optimizer.zero_grad()
+            self.gmm_parameters(return_parameters=False)
+            ps = self.predictive_score()
+            ell = self.expected_log_likelihood()
+            prior = self.expected_log_prior()
+            ent = self.entropy_gmm()
+            target = ps + self.beta * (ell + prior + ent)
+            target.backward()
+            torch.nn.utils.clip_grad_norm_(parameters, max_norm=5.0)
+            optimizer.step()
+        hook.remove()
+        for par in parameters:
+            par.requires_grad_(False)
+
+    @torch.no_grad()
+    def split_merge(self):
+        no_effect = True
+        self.gmm_parameters(return_parameters=False)
+        keep = torch.where(self.w_bar > 0.01)[0]
+        if len(keep) == 0:
+            keep = torch.argmax(self.w_bar).reshape(1)
+        if len(keep) == self.k and self.k > 1:
+            w_norm = self.w / self.w.norm(dim=0, keepdim=True).clamp_min(1e-12)
+            overlap = w_norm.T @ w_norm
+            sigma = self.sigma + 1e-3
+            distances = torch.full((self.k, self.k), float('inf'),
+                                   dtype=self.dtype, device=self.x.device)
+            for k in range(self.k):
+                for l in range(k+1, self.k):
+                    diff = self.mu[k] - self.mu[l]
+                    d = 0.25 * (
+                        (sigma[k] / sigma[l] + sigma[l] / sigma[k]).sum()
+                        - 2 * self.n
+                        + (diff.pow(2) * (1 / sigma[k] + 1 / sigma[l])).sum()
+                    )
+                    distances[k, l] = d
+                    distances[l, k] = d
+            distances[overlap < 0.95] = float('inf')
+            if distances.min() < 0.1:
+                idx = torch.argmin(distances).item()
+                k, l = divmod(idx, self.k)
+                remove = k if self.w_bar[k] < self.w_bar[l] else l
+                keep = keep[keep != remove]
+        eta_new = self.eta[keep]
+        self.eta = (eta_new - eta_new[0]).detach().clone()
+        self.mu = self.mu[keep].detach().clone()
+        self.log_s = self.log_s[keep].detach().clone()
+        self.log_sigma = self.log_sigma[keep].detach().clone()
+        if self.k != len(keep):
+            no_effect = False
+        self.k = len(keep)
+        return no_effect
+
+    def train(self, n_iter=100000, lr=0.001):
+        no_effect = False
+        while not no_effect:
+            self.sga(n_iter=10000, lr=lr)
+            no_effect = self.split_merge()
+        self.sga(n_iter=n_iter, lr=lr)
+
+    @torch.no_grad()
+    def predict(self, x_star):
+        x_star = x_star.to(dtype=self.dtype, device=self.x.device)
+        x_w_star = torch.cat([torch.ones(len(x_star), 1, dtype=self.dtype,
+                                       device=self.x.device), x_star], dim=1)
+        if self.varying_weights:
+            w = torch.softmax(x_w_star @ self.eta.T, dim=1)
+        else:
+            w = torch.softmax(self.eta[:, 0], dim=0).expand(len(x_star), -1)
+        Kxs = self.kernel(self.x, x_star)
+        A = torch.cholesky_solve(Kxs, self.Lk)
+        base_var = (1 - (Kxs * A).sum(dim=0)).clamp_min(0)
+        means = A.T @ self.mu.T
+        variances = base_var[:, None] + (A.pow(2).T @ self.log_s.exp().pow(2).T)
+        variances = variances + self.log_sigma.exp().pow(2)[None, :]
+        return w, means, variances
+
+    @torch.no_grad()
+    def sample_predictive(self, x_star, n_samples=10000):
+        w, means, variances = self.predict(x_star)
+        comp = torch.multinomial(w, n_samples, replacement=True)
+        sample_means = means.gather(1, comp)
+        sample_stds = variances.sqrt().gather(1, comp)
+        return torch.distributions.Normal(sample_means, sample_stds).sample()
+
+    @torch.no_grad()
+    def predictive_p(self, n_samples=5000, batch_size=250):
+        # G(y) is the average marginal log predictive density.
+        self.gmm_parameters(return_parameters=False)
+        means = self.mu.T
+        variances = (self.log_s.exp().pow(2)
+                     + self.log_sigma.exp().pow(2)[:, None]).T
+        log_w = torch.log(self.w.clamp_min(1e-300))
+        stds = variances.sqrt()
+        log_obs = torch.logsumexp(
+            log_w + torch.distributions.Normal(means, stds).log_prob(self.y[:, None]),
+            dim=1)
+        g_obs = log_obs.mean()
+        greater = 0
+        for start in range(0, n_samples, batch_size):
+            b = min(batch_size, n_samples - start)
+            comp = torch.multinomial(self.w, b, replacement=True)
+            sample_y = torch.distributions.Normal(
+                means.gather(1, comp), stds.gather(1, comp)).sample()
+            log_rep = []
+            for k in range(self.k):
+                log_rep.append(log_w[:, k, None] +
+                               torch.distributions.Normal(
+                                   means[:, k, None], stds[:, k, None]
+                               ).log_prob(sample_y))
+            g_rep = torch.logsumexp(torch.stack(log_rep, dim=2), dim=2).mean(dim=0)
+            greater += (g_obs > g_rep).sum().item()
+        return torch.tensor(greater / n_samples, dtype=self.dtype)
+
+def train_pvi(beta):
+    pvi = VGM_PVI_GP(
+        x=x,
+        y=y,
+        k_init=10,
+        beta=beta,
+        gamma=1.0,
+        varying_weights=True
+    )
+    pvi.train()
+    p = pvi.predictive_p()
+    print(beta, p)
+    return pvi, p
+
+def optimal_beta(alpha_level):
+    beta_high = 100
+    beta_low = 0.01
+    pvi_high, p_high = train_pvi(beta_high)
+    if p_high>=alpha_level:
+        return pvi_high
+    pvi_low, p_low = train_pvi(beta_low)
+    if p_low<=alpha_level:
+        return pvi_low
+    for _ in range(15):
+        beta_new = np.exp(np.log(beta_low)+(np.log(beta_high)-np.log(beta_low))/2)
+        pvi_new, p_new = train_pvi(beta_new)
+        if p_new <= alpha_level:
+            beta_high,pvi_high = deepcopy(beta_new),deepcopy(pvi_new)
+        else:
+            beta_low, pvi_low = deepcopy(beta_new),deepcopy(pvi_new)
+        if beta_high-beta_low < 0.01:
+            break
+    return pvi_low
 
 # load data
 x_obs = np.array([
@@ -90,125 +318,33 @@ x = torch.from_numpy(x).double()
 y = torch.from_numpy(y).double()
 n = x.shape[0]
 
-# initialize Gaussian process kernel
-K = (kernel(x,x)+ 1e-6 * torch.eye(n, dtype=torch.double)).detach()
-Lk = torch.linalg.cholesky(K).detach()
-Kinv = torch.cholesky_solve(torch.eye(n, dtype=torch.double), Lk).detach()
-logdetK = 2.0 * torch.sum(torch.log(torch.diag(Lk) + 1e-12)).detach()
+pvi05 = optimal_beta(.05)
+pvi99 = optimal_beta(.99)
 
-x_w = torch.hstack([torch.ones((len(x),1)),x])
+x_star = torch.linspace(x.min(), x.max(), 1000, dtype=torch.float64).reshape(-1, 1)
 
-k = 5
-fig, axs = plt.subplots(2,2,dpi=800,sharex=True,sharey=True)
-for axz in range(4):
-    beta = [0.01,0.5,1.0,100.0][axz]
-    ax = axs.flatten()[axz]
+samples05 = pvi05.sample_predictive(x_star, n_samples=100000)
+samples99 = pvi99.sample_predictive(x_star, n_samples=100000)
 
-    log_sigma =  -2.5*torch.ones(k)
-    # variational parameters
-    m = 2*torch.randn((k,n),dtype=torch.double)
-    log_s = torch.full((k,n,), -1.0, dtype=torch.double)
-    eta = torch.zeros(k,2,dtype=torch.double)
-    
-    log_sigma.requires_grad = True
-    m.requires_grad = True
-    log_s.requires_grad = True
-    eta.requires_grad = True
-    mask_eta = torch.ones(eta.shape,dtype=torch.double)
-    mask_eta[0] = 0
-    eta.register_hook(lambda grad: grad * mask_eta)
-    
-    optimizer = optim.Adam([eta,m,log_s], lr=0.01,maximize=True)
-    optimizer_sigma = optim.Adam([log_sigma], lr=0.01,maximize=True)
-    num_steps = 100000
-    for t in range(num_steps):
-        sigma = log_sigma.exp()+1e-10
-        
-        optimizer.zero_grad()
-        optimizer_sigma.zero_grad()
-        
-        w = x_w@eta.T
-        w = (w-torch.logsumexp(w, 1).unsqueeze(1)).exp()
-        w_bar = w.mean(axis=0)
-        
-        expected_log_prior = 0
-        for comp in range(k):
-            const_term = -n/2*math.log(2.0 * math.pi)
-            log_det = -0.5*logdetK
-            quad_m = -0.5*torch.dot(m[comp],torch.cholesky_solve(m[comp].unsqueeze(1), Lk).squeeze(1))
-            trace_term = -0.5*torch.sum(torch.exp(2*log_s[comp]) * torch.diag(Kinv))
-            expected_log_prior += w_bar[comp]*(const_term+log_det+quad_m+trace_term)
-        
-        expected_log_likelihood = 0
-        for comp in range(k):
-            expected_log_likelihood += w_bar[comp]*(-n/2*math.log(2.0*math.pi*sigma[comp]**2)-1/(2*sigma[comp]**2)*((y-m[comp]).pow(2).sum()+torch.sum(torch.exp(2*log_s[comp]))))
-        
-        entropy = 0
-        for i in range(k):
-            inner = 0
-            zi_log = torch.ones(k)
-            for j in range(k):
-                zij_log = torch.distributions.Normal(m[j],torch.sqrt(torch.exp(2*log_s[i])+torch.exp(2*log_s[j]))+1e-5).log_prob(m[i]).sum()+w_bar[j].log()
-                zi_log[j] = zij_log
-            entropy += w_bar[i] * torch.logsumexp(zi_log,0)
-        entropy *= -1
-        
-        score = 0
-        for comp in range(k):
-            score += (w[:,comp]*torch.distributions.Normal(m[comp],torch.sqrt(torch.exp(2*log_s[comp])+sigma[comp]**2)).log_prob(y)).sum()
-        
-        elbo = expected_log_likelihood+expected_log_prior+entropy
-        target = score+beta*elbo  
-        
-        target.backward()
-        optimizer.step()
-        if t>= 25000 and t%200==0:
-            optimizer_sigma.step()
-        
-    m.requires_grad = False
-    log_s.requires_grad = False
-    eta.requires_grad = False
-    log_sigma.requires_grad = False
-    sigma = log_sigma.exp()+1e-10
-    
-    with torch.no_grad():
-        x_star = torch.linspace(x.min(), x.max(), 1000,dtype=torch.double).reshape(-1, 1)
-        x_w_star = torch.hstack([torch.ones((len(x_star),1)),x_star])
-        w_star = x_w_star@eta.T
-        w_star = (w_star-torch.logsumexp(w_star, 1).unsqueeze(1)).exp()
-        
-        mean_star,var_star = [],[]
-        for comp in range(k):
-             m_star, s2_star = predict(x_star,m[comp],log_s[comp])
-             mean_star.append(m_star)
-             var_star.append(s2_star)
-        
-        q5,q95,q50,q25,q75,q01,q99 = [],[],[],[],[],[],[]
-        for i in range(len(x_star)):
-            sample = []
-            anz = np.random.multinomial(100000,w_star[i].numpy())
-            for comp in range(k):
-                if anz[comp]>0:
-                    sample.append(np.random.normal(mean_star[comp][i].item(), np.sqrt(var_star[comp][i]+sigma[comp]**2).item(),size=anz[comp]))
-            sample = np.hstack(sample)
-            q5.append(np.quantile(sample,q=0.05))
-            q95.append(np.quantile(sample,q=0.95))
-            q50.append(np.quantile(sample,q=0.50))
-            q25.append(np.quantile(sample,q=0.25))
-            q75.append(np.quantile(sample,q=0.75))
-            q01.append(np.quantile(sample,q=0.01))
-            q99.append(np.quantile(sample,q=0.99))
+quantiles05 = torch.quantile(samples05,torch.tensor([0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99],dtype=samples05.dtype),dim=1)
+quantiles99 = torch.quantile(samples99,torch.tensor([0.01, 0.05, 0.25, 0.50, 0.75, 0.95, 0.99],dtype=samples99.dtype),dim=1)
 
-        ax.scatter(x,y,s=3,color='black')
-        ax.plot(x_star,q5,color='gray',alpha=0.9)
-        ax.plot(x_star,q95,color='gray',alpha=0.9)
-        ax.plot(x_star,q50,color='gray',alpha=0.9)
-        ax.plot(x_star,q25,color='gray',alpha=0.9)
-        ax.plot(x_star,q75,color='gray',alpha=0.9)
-        ax.plot(x_star,q99,color='gray',alpha=0.9)
-        ax.plot(x_star,q01,color='gray',alpha=0.9)
-        ax.grid(alpha=0.3)
-        ax.set_title(r'$\beta=$'+str(beta))
-        ax.text(-0.05, 1.05,['A)','B)','C)','D)'][axz], transform=ax.transAxes, weight='bold')
+color_posterior = "tab:blue"
+color_pvi99 = "tab:red"
+color_pvi05 = 'tab:orange'
+fig_width = 8
+size_labels = 8
+size_titles = 10
+fig, axs = plt.subplots(1,2,dpi=800,sharex=True,figsize=(fig_width,3/2*.5*((5**.5 - 1) / 2)*fig_width))
+for q in range(7):
+    axs[0].plot(x_star.numpy(), quantiles99[q].numpy(), color="gray")
+    axs[1].plot(x_star.numpy(), quantiles05[q].numpy(), color="gray")
+axs[0].text(-0.05, 1.05,'A)', transform=axs[0].transAxes, weight='bold')
+axs[0].set_title(r'VGM-PVI $(\alpha=0.99)$')
+axs[1].text(-0.05, 1.05,'B)', transform=axs[1].transAxes, weight='bold')
+axs[1].set_title(r'VGM-PVI $(\alpha=0.05)$')
+for ax in axs.flatten():
+    ax.scatter(x.numpy(), y.numpy(), s=3, color="black")
+    ax.grid(alpha=0.3)
 fig.tight_layout()
 plt.show()
